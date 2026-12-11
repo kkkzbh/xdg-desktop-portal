@@ -30,6 +30,18 @@ user runtime ``doc`` directory. It usually is ``/run/user/[UID]/doc``, where
 Inside the Flatpak sandbox, files for which the app has permission to access are
 available at ``/run/flatpak/doc``.
 
+A runtime directory has one Document portal mount owner: the instance holding
+an exclusive lock on ``$XDG_RUNTIME_DIR/doc.lock``, which it keeps until FUSE
+teardown is complete. An instance on another D-Bus session using the same
+runtime directory, such as one started by ``dbus-run-session``, fails to
+initialize and leaves the existing mount alone. Independent sessions should use
+independent runtime directories.
+
+When using ``--replace``, the new instance waits for the previous owner on the
+same D-Bus session to disconnect before initializing FUSE. After a crash, the
+next instance acquires the lock and removes the disconnected FUSE mount, if
+``fusermount3`` did not already remove it.
+
 Like any FUSE filesystem, it exposes inodes through the FUSE API.
 
 Domains

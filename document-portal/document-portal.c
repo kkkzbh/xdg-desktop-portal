@@ -41,10 +41,15 @@ static GError *exit_error = NULL;
 static dev_t fuse_dev = 0;
 static GQueue get_mount_point_invocations = G_QUEUE_INIT;
 static XdpDbusDocuments *dbus_api;
-
 static gboolean opt_verbose;
 static gboolean opt_replace;
 static gboolean opt_version;
+static guint replacement_watch;
+static enum {
+  HANDOVER_NONE,
+  HANDOVER_WAITING,
+  HANDOVER_STOPPING,
+} handover_state;
 
 XdpAppInfoRegistry *app_info_registry;
 
@@ -1704,16 +1709,12 @@ on_bus_acquired (GDBusConnection *connection,
 }
 
 static void
-on_name_acquired (GDBusConnection *connection,
-                  const gchar     *name,
-                  gpointer         user_data)
+init_fuse (void)
 {
   struct stat stbuf;
   gpointer invocation;
 
-  g_debug ("%s acquired", name);
-
-  if (!xdp_fuse_init (opt_replace, &exit_error))
+  if (!xdp_fuse_init (&exit_error))
     {
       final_exit_status = 6;
       g_printerr ("fuse init failed: %s", exit_error->message);
@@ -1742,6 +1743,67 @@ on_name_acquired (GDBusConnection *connection,
 }
 
 static void
+on_replaced_owner_vanished (GDBusConnection *connection,
+                           const char      *name,
+                           gpointer         user_data)
+{
+  g_clear_handle_id (&replacement_watch, g_bus_unwatch_name);
+  if (handover_state == HANDOVER_STOPPING)
+    g_main_loop_quit (loop);
+  else
+    {
+      g_assert (handover_state == HANDOVER_WAITING);
+      handover_state = HANDOVER_NONE;
+      init_fuse ();
+    }
+}
+
+static void
+on_name_owner_changed (GDBusConnection *connection,
+                       const char      *sender_name,
+                       const char      *object_path,
+                       const char      *interface_name,
+                       const char      *signal_name,
+                       GVariant        *parameters,
+                       gpointer         user_data)
+{
+  const char *name, *old_owner, *new_owner;
+
+  g_variant_get (parameters, "(&s&s&s)", &name, &old_owner, &new_owner);
+  if (g_strcmp0 (new_owner, g_dbus_connection_get_unique_name (connection)) != 0)
+    return;
+
+  /* Use the owner from the actual transition, rather than a racy lookup
+   * before RequestName, so concurrent replacements wait for the right peer. */
+  if (old_owner[0] != '\0')
+    {
+      /* The unique name remains until the previous instance has finished
+       * FUSE teardown, even though its well-known name already belongs to us. */
+      handover_state = HANDOVER_WAITING;
+      replacement_watch = g_bus_watch_name_on_connection (connection,
+                                                          old_owner,
+                                                          G_BUS_NAME_WATCHER_FLAGS_NONE,
+                                                          NULL,
+                                                          on_replaced_owner_vanished,
+                                                          NULL, NULL);
+    }
+  else
+    init_fuse ();
+}
+
+static void
+on_name_acquired (GDBusConnection *connection,
+                  const gchar     *name,
+                  gpointer         user_data)
+{
+  g_debug ("%s acquired", name);
+  /* With --replace, NameOwnerChanged supplies the previous unique owner.
+   * Use that transition as the single starting point for the handover. */
+  if (!opt_replace)
+    init_fuse ();
+}
+
+static void
 on_name_lost (GDBusConnection *connection,
               const gchar     *name,
               gpointer         user_data)
@@ -1754,7 +1816,14 @@ on_name_lost (GDBusConnection *connection,
   if (exit_error == NULL)
     g_set_error (&exit_error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "D-Bus name \"%s\" lost", name);
 
-  g_main_loop_quit (loop);
+  if (handover_state == HANDOVER_WAITING)
+    {
+      /* A subsequent replacement waits for our unique name to vanish. Keep
+       * the handover chain intact until the actual mount owner has exited. */
+      handover_state = HANDOVER_STOPPING;
+    }
+  else
+    g_main_loop_quit (loop);
 }
 
 gboolean
@@ -1834,6 +1903,7 @@ main (int    argc,
       char **argv)
 {
   guint owner_id;
+  guint owner_changed_subscription = 0;
 
   g_autoptr(GError) error = NULL;
   g_autofree char *path = NULL;
@@ -1925,6 +1995,17 @@ main (int    argc,
       signal (SIGPIPE, SIG_IGN) == SIG_ERR)
     exit (5);
 
+  if (opt_replace)
+    owner_changed_subscription = g_dbus_connection_signal_subscribe (session_bus,
+                                                                     "org.freedesktop.DBus",
+                                                                     "org.freedesktop.DBus",
+                                                                     "NameOwnerChanged",
+                                                                     "/org/freedesktop/DBus",
+                                                                     "org.freedesktop.portal.Documents",
+                                                                     G_DBUS_SIGNAL_FLAGS_NONE,
+                                                                     on_name_owner_changed,
+                                                                     NULL, NULL);
+
   owner_id = g_bus_own_name (G_BUS_TYPE_SESSION,
                              "org.freedesktop.portal.Documents",
                              G_BUS_NAME_OWNER_FLAGS_ALLOW_REPLACEMENT | (opt_replace ? G_BUS_NAME_OWNER_FLAGS_REPLACE : 0),
@@ -1935,6 +2016,10 @@ main (int    argc,
                              NULL);
 
   g_main_loop_run (loop);
+
+  if (owner_changed_subscription != 0)
+    g_dbus_connection_signal_unsubscribe (session_bus, owner_changed_subscription);
+  g_clear_handle_id (&replacement_watch, g_bus_unwatch_name);
 
   while ((invocation = g_queue_pop_head (&get_mount_point_invocations)) != NULL)
     {

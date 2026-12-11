@@ -22,6 +22,7 @@
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <glib/gprintf.h>
+#include <libglnx.h>
 #include <sys/file.h>
 
 #include "document-store.h"
@@ -123,6 +124,8 @@
 static GThread *fuse_thread = NULL;
 static struct fuse_session *session = NULL;
 G_LOCK_DEFINE (session);
+/* Held from before we look at the mountpoint until FUSE teardown is done */
+static GLnxLockFile mount_lock;
 static char *mount_path = NULL;
 static uid_t my_uid;
 static gid_t my_gid;
@@ -3789,30 +3792,69 @@ get_mountpoint_state (const char *path)
   return MOUNTPOINT_STATE_UNMOUNTED;
 }
 
-static void
-unmount_existing (const char *path)
+/* Called with mount_lock held, so no instance which follows the same protocol
+ * serves the mountpoint. */
+static gboolean
+claim_mountpoint (const char  *path,
+                  GError     **error)
 {
   char *umount_argv[] = { "fusermount3", "-u", "-z", (char *) path, NULL };
-  struct stat st;
-  int count = 0;
+  int attempt;
 
-  g_spawn_sync (NULL, umount_argv, NULL, G_SPAWN_SEARCH_PATH,
-                NULL, NULL, NULL, NULL, NULL, NULL);
+  for (attempt = 0; attempt < 10; attempt++)
+    {
+      switch (get_mountpoint_state (path))
+        {
+        case MOUNTPOINT_STATE_UNMOUNTED:
+          return TRUE;
 
-  g_usleep (10000); /* 10ms */
-  while (stat (path, &st) == -1 && count++ < 10)
-    g_usleep (10000); /* 10ms */
+        case MOUNTPOINT_STATE_LIVE:
+          /* Served by something which does not take mount_lock, e.g. an
+           * instance of an older version, or a foreign FUSE file system. */
+          g_set_error (error, XDG_DESKTOP_PORTAL_ERROR,
+                       XDG_DESKTOP_PORTAL_ERROR_FAILED,
+                       "%s is still in use", path);
+          return FALSE;
+
+        case MOUNTPOINT_STATE_STALE:
+          /* The auto_unmount helper of the instance which left the mount
+           * behind might unmount it concurrently, so the exit status of
+           * fusermount3 does not matter, only the state afterwards does. */
+          g_spawn_sync (NULL, umount_argv, NULL, G_SPAWN_SEARCH_PATH,
+                        NULL, NULL, NULL, NULL, NULL, NULL);
+          g_usleep (10000); /* 10ms */
+          break;
+        }
+    }
+
+  g_set_error (error, XDG_DESKTOP_PORTAL_ERROR, XDG_DESKTOP_PORTAL_ERROR_FAILED,
+               "Unable to unmount stale mount %s", path);
+  return FALSE;
 }
 
 gboolean
-xdp_fuse_init (gboolean   replace,
-               GError   **error)
+xdp_fuse_init (GError **error)
 {
   g_autoptr(XdpDomain) by_app_domain = NULL;
   g_autoptr(XdpDomain) root_domain = NULL;
+  g_auto(GLnxLockFile) lock = { 0, };
+  g_autofree char *lock_path = NULL;
   XdpFuseThreadData thread_data = {0};
   struct rlimit rl;
   const char *path;
+
+  path = xdp_fuse_get_mountpoint ();
+  lock_path = g_strconcat (path, ".lock", NULL);
+
+  /* D-Bus name ownership only orders instances on the same bus. Instances on
+   * other buses can share our runtime dir (e.g. dbus-run-session), so the
+   * mountpoint has its own owner: whoever holds this lock. The kernel drops
+   * it when the owner dies. */
+  if (!glnx_make_lock_file (AT_FDCWD, lock_path, LOCK_EX | LOCK_NB, &lock, error))
+    {
+      g_prefix_error (error, "Unable to acquire document mount %s: ", path);
+      return FALSE;
+    }
 
   my_uid = getuid ();
   my_gid = getgid ();
@@ -3837,34 +3879,8 @@ xdp_fuse_init (gboolean   replace,
       setrlimit (RLIMIT_NOFILE, &rl);
     }
 
-  path = xdp_fuse_get_mountpoint ();
-
-  switch (get_mountpoint_state (path))
-    {
-    case MOUNTPOINT_STATE_UNMOUNTED:
-      break;
-
-    case MOUNTPOINT_STATE_LIVE:
-      /* Without --replace, we did not take over the D-Bus name from another
-       * instance, so the mount belongs to an instance on another bus which
-       * shares our runtime dir (e.g. a nested dbus-run-session). Taking over
-       * its mount would break all of its users. */
-      if (!replace)
-        {
-          g_set_error (error, XDG_DESKTOP_PORTAL_ERROR,
-                       XDG_DESKTOP_PORTAL_ERROR_FAILED,
-                       "%s is in use by another instance", path);
-          return FALSE;
-        }
-
-      /* We replaced an instance on our bus, which is still shutting down.
-       * Unmount its mount ourselves instead of racing with it. */
-      G_GNUC_FALLTHROUGH;
-
-    case MOUNTPOINT_STATE_STALE:
-      unmount_existing (path);
-      break;
-    }
+  if (!claim_mountpoint (path, error))
+    return FALSE;
 
   if (g_mkdir_with_parents (path, 0700))
     {
@@ -3895,6 +3911,9 @@ xdp_fuse_init (gboolean   replace,
 
   g_assert (session != NULL);
 
+  mount_lock = lock;
+  lock = (GLnxLockFile) { 0, };
+
   return TRUE;
 }
 
@@ -3916,6 +3935,8 @@ xdp_fuse_exit (void)
 
   g_clear_pointer (&fuse_thread, g_thread_join);
   g_assert (session == NULL);
+
+  glnx_release_lock_file (&mount_lock);
 }
 
 const char *
