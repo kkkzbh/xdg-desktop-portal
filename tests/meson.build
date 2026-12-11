@@ -92,6 +92,7 @@ tests = {
   'clipboard': {},
   'credential': {},
   'documents': {},
+  'document_mount': {},
   'document_fuse_layout': {},
   'document_fuse_perms': {},
   'document_fuse_semantics': {},
